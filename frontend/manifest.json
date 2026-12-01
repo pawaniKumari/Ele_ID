@@ -1,0 +1,15 @@
+{
+  "name": "Safari Elephant Re-ID",
+  "short_name": "ElephantID",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#1b5e20",
+  "icons": [
+    {
+      "src": "/static/icon.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    }
+  ]
+}

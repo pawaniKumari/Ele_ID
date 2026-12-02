@@ -33,7 +33,6 @@ faiss-cpu==1.16.0
 fastapi==0.162.2
 fastjsonschema==2.22.3
 filelock==4.2.4
-python-dotenv==1.0.1
 fonttools==4.68.0
 fsspec==2026.9.0
 gdown==6.5.2

@@ -45,5 +45,4 @@ Thumbs.db
 *.pth
 *.onnx
 
-# Project local data
-backend/images/
+

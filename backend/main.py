@@ -5,17 +5,17 @@ import asyncio
 from pathlib import Path
 from typing import Tuple, Optional
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from PIL import Image
+from pydantic import BaseModel
+from PIL import Image, ImageOps
 import timm
 import torch
 import torchvision.transforms as T
 from ultralytics import YOLO
 from supabase import create_client, Client
-from PIL import Image, ImageOps
 
 # Load .env configuration
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -23,6 +23,7 @@ load_dotenv(dotenv_path=BACKEND_DIR / ".env", override=True)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "safari-admin-2026")
 BUCKET_NAME = "elephants_images"
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -51,6 +52,23 @@ reid_transform = T.Compose([
     T.ToTensor(),
     T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
+
+# Request schemas for tourist sighting submissions & admin moderation
+class SightingSubmission(BaseModel):
+    inference_id: str
+    suggested_name: Optional[str] = "Unnamed Individual"
+    gender: Optional[str] = "Unknown"
+    age_group: Optional[str] = "Unknown"
+    distinctive_features: str
+    location_notes: Optional[str] = ""
+
+class AdminApprovalRequest(BaseModel):
+    approved_name: str
+    gender: str = "Unknown"
+    age_group: str = "Unknown"
+    distinctive_features: str = ""
+    bio: str = ""
+    merge_with_existing_name: Optional[str] = None
 
 # Detects and crops the primary elephant bounding box
 def extract_elephant_crop(image: Image.Image) -> Image.Image:
@@ -123,7 +141,7 @@ async def identify_elephant_endpoint(file: UploadFile = File(...)):
 
     latency_ms = round((time.perf_counter() - start_timer) * 1000, 2)
 
-    # Step 4: Persist Query Image & Save Telemetry to 'elephants_images' bucket
+    # Step 4: Persist Query Image & Save Telemetry (including embedding) to 'elephants_images' bucket
     unique_filename = f"queries/{int(time.time())}_{file.filename}"
     supabase.storage.from_(BUCKET_NAME).upload(
         path=unique_filename,
@@ -132,29 +150,135 @@ async def identify_elephant_endpoint(file: UploadFile = File(...)):
     )
     query_image_public_url = supabase.storage.from_(BUCKET_NAME).get_public_url(unique_filename)
 
-    supabase.table("tourist_inferences").insert({
+    log_res = supabase.table("tourist_inferences").insert({
         "query_image_url": query_image_public_url,
         "matched_elephant_id": matched_profile["id"] if matched_profile else None,
         "similarity_score": similarity,
-        "latency_ms": latency_ms
+        "latency_ms": latency_ms,
+        "embedding": query_vector
     }).execute()
+
+    inference_id = log_res.data[0]["id"] if log_res.data else None
 
     return {
         "identified": matched_profile is not None,
+        "inference_id": inference_id,
         "similarity_score": round(similarity, 4),
         "latency_ms": latency_ms,
         "query_image_url": query_image_public_url,
         "elephant_data": matched_profile if matched_profile else {
             "name": "Unregistered / Unknown Elephant",
-            "bio": "The observed animal does not exceed the similarity confidence threshold for known registry individuals.",
+            "bio": "We couldn't confidently match this elephant to the current registry yet. This may be a new individual or one that needs more reference photos. You can share sighting details below to help the team review and protect this elephant.",
             "distinctive_features": "Not cataloged",
             "gender": "Unknown",
-            "age_group": "Unknown"
+            "age_group": "Unknown",
+            "all_images": []
         }
     }
 
+# Tourist submits details for an unrecognized elephant
+@app.post("/api/v1/sightings")
+async def submit_unrecognized_sighting(payload: SightingSubmission):
+    inf_res = (
+        supabase.table("tourist_inferences")
+        .select("query_image_url, embedding")
+        .eq("id", payload.inference_id)
+        .single()
+        .execute()
+    )
+    if not inf_res.data:
+        raise HTTPException(status_code=404, detail="Scan session not found.")
+
+    supabase.table("pending_sightings").insert({
+        "image_url": inf_res.data["query_image_url"],
+        "embedding": inf_res.data["embedding"],
+        "suggested_name": payload.suggested_name or "Unnamed Individual",
+        "gender": payload.gender,
+        "age_group": payload.age_group,
+        "distinctive_features": payload.distinctive_features,
+        "location_notes": payload.location_notes,
+        "status": "pending"
+    }).execute()
+
+    return {"status": "submitted", "message": "Thank you! Your sighting has been sent to park admins for verification."}
+
+# Park admin moderation endpoints
+def verify_admin(x_admin_key: str):
+    if x_admin_key != ADMIN_KEY:
+        raise HTTPException(status_code=401, detail="Invalid admin key.")
+
+@app.get("/api/v1/admin/pending")
+async def list_pending_sightings(x_admin_key: str = Header(...)):
+    verify_admin(x_admin_key)
+    res = (
+        supabase.table("pending_sightings")
+        .select("id, created_at, image_url, suggested_name, gender, age_group, distinctive_features, location_notes, status")
+        .eq("status", "pending")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return {"pending": res.data}
+
+@app.post("/api/v1/admin/approve/{sighting_id}")
+async def approve_sighting(sighting_id: str, approval: AdminApprovalRequest, x_admin_key: str = Header(...)):
+    verify_admin(x_admin_key)
+
+    sighting_res = (
+        supabase.table("pending_sightings")
+        .select("*")
+        .eq("id", sighting_id)
+        .single()
+        .execute()
+    )
+    if not sighting_res.data:
+        raise HTTPException(status_code=404, detail="Pending sighting not found.")
+
+    sighting = sighting_res.data
+
+    if approval.merge_with_existing_name:
+        existing_res = (
+            supabase.table("elephant_gallery")
+            .select("name, gender, age_group, distinctive_features, bio")
+            .eq("name", approval.merge_with_existing_name)
+            .limit(1)
+            .execute()
+        )
+        if not existing_res.data:
+            raise HTTPException(status_code=404, detail=f"No existing elephant named '{approval.merge_with_existing_name}'.")
+
+        base = existing_res.data[0]
+        supabase.table("elephant_gallery").insert({
+            "name": base["name"],
+            "gender": base["gender"],
+            "age_group": base["age_group"],
+            "distinctive_features": base["distinctive_features"],
+            "bio": base["bio"],
+            "image_url": sighting["image_url"],
+            "embedding": sighting["embedding"]
+        }).execute()
+    else:
+        supabase.table("elephant_gallery").insert({
+            "name": approval.approved_name,
+            "gender": approval.gender,
+            "age_group": approval.age_group,
+            "distinctive_features": approval.distinctive_features or sighting["distinctive_features"],
+            "bio": approval.bio or f"Cataloged from visitor sighting ({sighting.get('location_notes', '')}).",
+            "image_url": sighting["image_url"],
+            "embedding": sighting["embedding"]
+        }).execute()
+
+    supabase.table("pending_sightings").update({"status": "approved"}).eq("id", sighting_id).execute()
+    return {"status": "approved", "elephant_name": approval.merge_with_existing_name or approval.approved_name}
+
+@app.post("/api/v1/admin/reject/{sighting_id}")
+async def reject_sighting(sighting_id: str, x_admin_key: str = Header(...)):
+    verify_admin(x_admin_key)
+    supabase.table("pending_sightings").update({"status": "rejected"}).eq("id", sighting_id).execute()
+    return {"status": "rejected"}
+
 # Serve Mobile Web Frontend
 FRONTEND_DIR = BACKEND_DIR.parent / "frontend"
+BACKEND_IMAGES_DIR = BACKEND_DIR / "images"
 
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -162,3 +286,6 @@ if FRONTEND_DIR.exists():
     @app.get("/")
     async def serve_index():
         return FileResponse(FRONTEND_DIR / "index.html")
+
+if BACKEND_IMAGES_DIR.exists():
+    app.mount("/images", StaticFiles(directory=str(BACKEND_IMAGES_DIR)), name="images")
